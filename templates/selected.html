@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Selected Coins</title>
+
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
+
+<style>
+body { margin:0; background:#0f172a; color:white; font-family: Arial; }
+#coins, #intervals {
+  display:flex; flex-wrap:wrap; gap:8px; padding:10px;
+  border-bottom:1px solid #1e293b; background:#020617;
+}
+.coin, .interval {
+  padding:6px 12px; cursor:pointer; border-radius:6px;
+  background:#020617; border:1px solid #1e293b;
+}
+.coin.active, .interval.active {
+  background:#1e293b; border-color:#60a5fa;
+}
+#chart-container { height:calc(100vh - 120px); }
+#chart { height:calc(100% - 150px); }
+#rsi { height:150px; }
+.back { margin-left:auto; color:white; text-decoration:none; }
+</style>
+</head>
+
+<body>
+
+<div id="coins">
+  {% for coin in selected %}
+    <div class="coin" onclick="loadCoin('{{ coin }}', this)">{{ coin }}</div>
+  {% endfor %}
+  <a class="back" href="/dashboard">← Back</a>
+</div>
+
+<div id="intervals">
+  <div class="interval active" onclick="changeInterval('2s',this)">2s</div>
+  <div class="interval" onclick="changeInterval('5s',this)">5s</div>
+  <div class="interval" onclick="changeInterval('15s',this)">15s</div>
+  <div class="interval" onclick="changeInterval('30s',this)">30s</div>
+  <div class="interval" onclick="changeInterval('1m',this)">1m</div>
+  <div class="interval" onclick="changeInterval('5m',this)">5m</div>
+  <div class="interval" onclick="changeInterval('15m',this)">15m</div>
+  <div class="interval" onclick="changeInterval('1h',this)">1h</div>
+  <div class="interval" onclick="changeInterval('1d',this)">1d</div>
+</div>
+
+<div id="chart-container">
+  <div id="chart"></div>
+  <div id="rsi"></div>
+</div>
+
+<script>
+  /* ================== BUY/SELL SIGNALS ================== */
+let notifiedFib05Buy = false;
+let notifiedFib05Sell = false;
+let notifiedGoldenBuy = false;
+let notifiedGoldenSell = false;
+
+function computeTrend() {
+  // Simple moving average over last 20 1-hour candles
+  const oneHourCandles = candleData.filter(c => currentInterval === '1h');
+  if(oneHourCandles.length < 20) return 'neutral';
+  const sma = oneHourCandles.slice(-20).reduce((acc,c)=>acc+c.close,0)/20;
+  const lastClose = oneHourCandles.at(-1).close;
+  return lastClose > sma ? 'uptrend' : 'downtrend';
+}
+
+function checkSignals(fib) {
+  if(!currentCandle) return;
+  const price = currentCandle.close;
+
+  // RSI last value
+  const lastRSI = rsiSeries.data().at(-1)?.value || 50;
+
+  // Determine trend
+  const trend = computeTrend();
+
+  // BUY/SELL at Fib 0.5
+  if(!notifiedFib05Buy && price >= fib.fib_05 && price <= fib.fib_05*1.001 && lastRSI < 35 && trend === 'uptrend'){
+      notifiedFib05Buy = true;
+      alert(`BUY signal at Fib 0.5: ${price}`);
+  }
+  if(!notifiedFib05Sell && price <= fib.fib_05 && price >= fib.fib_05*0.999 && lastRSI > 65 && trend === 'downtrend'){
+      notifiedFib05Sell = true;
+      alert(`SELL signal at Fib 0.5: ${price}`);
+  }
+
+  // BUY/SELL in Golden Pocket
+  if(!notifiedGoldenBuy && price >= fib.fib_618 && price <= fib.fib_65 && lastRSI < 35 && trend === 'uptrend'){
+      notifiedGoldenBuy = true;
+      alert(`BUY signal in Golden Pocket: ${price}`);
+  }
+  if(!notifiedGoldenSell && price >= fib.fib_618 && price <= fib.fib_65 && lastRSI > 65 && trend === 'downtrend'){
+      notifiedGoldenSell = true;
+      alert(`SELL signal in Golden Pocket: ${price}`);
+  }
+}
+
+/* ================== CHART SETUP ================== */
+const chart = LightweightCharts.createChart(document.getElementById("chart"), {
+  layout:{ background:{color:'#0f172a'}, textColor:'#e5e7eb' },
+  grid:{ vertLines:{color:'#1e293b'}, horzLines:{color:'#1e293b'} }
+});
+const series = chart.addCandlestickSeries();
+
+const rsiChart = LightweightCharts.createChart(document.getElementById("rsi"), {
+  height:150,
+  layout:{ background:{color:'#0f172a'}, textColor:'#e5e7eb' }
+});
+const rsiSeries = rsiChart.addLineSeries({ color:'#f43f5e' });
+
+/* ================== STATE ================== */
+let candleData = [];
+let currentCandle = null;
+let currentSymbol = null;
+let currentInterval = '2s';
+let polling = null;
+
+/* ================== INTERVAL MAP ================== */
+const intervalSeconds = {
+  '2s':2,'5s':5,'15s':15,'30s':30,
+  '1m':60,'5m':300,'15m':900,
+  '1h':3600,'1d':86400
+};
+
+/* ================== FIB ================== */
+let fib05Line=null, goldenUpper=null, goldenLower=null;
+
+function clearFib(){
+  if(fib05Line) series.removePriceLine(fib05Line);
+  if(goldenUpper) series.removePriceLine(goldenUpper);
+  if(goldenLower) series.removePriceLine(goldenLower);
+}
+
+/* ================== COMPUTE FIB (1-HOUR) ================== */
+function computeFibLevels(){
+  if(!candleData.length) return null;
+
+  // Filter 1-hour candles only
+  const oneHourCandles = candleData.filter(c => currentInterval === '1h' || currentInterval==='1d');
+  if(!oneHourCandles.length) return null;
+
+  const high = Math.max(...oneHourCandles.map(c=>c.high));
+  const low = Math.min(...oneHourCandles.map(c=>c.low));
+
+  return {
+    fib_05: low + (high - low) * 0.5,
+    fib_618: low + (high - low) * 0.618,
+    fib_65: low + (high - low) * 0.65
+  };
+}
+
+/* ================== DRAW FIB ================== */
+function drawFibLevels() {
+  clearFib();
+  const fib = computeFibLevels();
+  if(!fib) return;
+
+  // Fib 0.5
+  fib05Line = series.createPriceLine({
+    price: fib.fib_05,
+    color: '#38bdf8',
+    lineWidth: 2,
+    title: 'Fib 0.5'
+  });
+
+  // Golden pocket (0.618–0.65)
+  goldenUpper = series.createPriceLine({
+    price: fib.fib_65,
+    color: 'rgba(250,204,21,0.7)',
+    lineWidth: 2,
+    title: 'Golden Pocket Upper'
+  });
+  goldenLower = series.createPriceLine({
+    price: fib.fib_618,
+    color: 'rgba(250,204,21,0.7)',
+    lineWidth: 2,
+    title: 'Golden Pocket Lower'
+  });
+
+  checkFibNotification(fib);
+}
+
+/* ================== NOTIFICATIONS ================== */
+let notifiedFib05 = false;
+let notifiedGolden = false;
+
+function checkFibNotification(fib){
+  if(!currentCandle) return;
+
+  const price = currentCandle.close;
+
+  // Notify Fib 0.5 once
+  if(!notifiedFib05 && Math.abs(price - fib.fib_05)/price < 0.001){
+    notifiedFib05 = true;
+    alert(`Price hit Fib 0.5 at ${price}`);
+  }
+
+  // Notify Golden Pocket once
+  if(!notifiedGolden && price >= fib.fib_618 && price <= fib.fib_65){
+    notifiedGolden = true;
+    alert(`Price in Golden Pocket (${fib.fib_618.toFixed(2)} - ${fib.fib_65.toFixed(2)}) at ${price}`);
+  }
+}
+
+/* ================== LOAD COIN ================== */
+async function loadCoin(symbol,el){
+  document.querySelectorAll('.coin').forEach(c=>c.classList.remove('active'));
+  if(el) el.classList.add('active');
+
+  currentSymbol = symbol;
+  clearInterval(polling);
+  notifiedFib05 = false;
+  notifiedGolden = false;
+
+  await fetchCandles();
+  drawFibLevels();
+  startRealtime();
+}
+
+/* ================== CHANGE INTERVAL ================== */
+function changeInterval(i,el){
+  currentInterval = i;
+  document.querySelectorAll('.interval').forEach(b=>b.classList.remove('active'));
+  el.classList.add('active');
+  if(currentSymbol) loadCoin(currentSymbol, document.querySelector('.coin.active'));
+}
+
+/* ================== FETCH HISTORY ================== */
+async function fetchCandles(){
+  const apiInterval = currentInterval.endsWith('s') ? '1m' : currentInterval;
+  const res = await fetch(`/api/candles/${currentSymbol}/${apiInterval}`);
+  candleData = await res.json();
+  series.setData(candleData);
+  currentCandle = candleData.at(-1);
+  updateRSI();
+}
+
+/* ================== REALTIME ================== */
+function startRealtime(){
+  polling = setInterval(async()=>{
+    const res = await fetch(`/api/latest_price/${currentSymbol}`);
+    const {price} = await res.json();
+    const now = Math.floor(Date.now()/1000);
+    const dur = intervalSeconds[currentInterval];
+
+    if(!currentCandle || now-currentCandle.time>=dur){
+      currentCandle={
+        time:now-now%dur,
+        open:price, high:price, low:price, close:price
+      };
+      candleData.push(currentCandle);
+      series.update(currentCandle);
+    } else {
+      currentCandle.high=Math.max(currentCandle.high,price);
+      currentCandle.low=Math.min(currentCandle.low,price);
+      currentCandle.close=price;
+      series.update(currentCandle);
+    }
+
+    drawFibLevels(); // <-- update Fib and check notifications
+    updateRSI();
+  },1000);
+}
+
+/* ================== RSI ================== */
+function updateRSI(){
+  if(candleData.length<15) return;
+  let data=[];
+  for(let i=14;i<candleData.length;i++){
+    let gains=0,loss=0;
+    for(let j=i-13;j<=i;j++){
+      let d=candleData[j].close-candleData[j-1].close;
+      d>0?gains+=d:loss-=d;
+    }
+    let rs=gains/(loss||1);
+    data.push({time:candleData[i].time,value:100-(100/(1+rs))});
+  }
+  rsiSeries.setData(data);
+}
+
+/* ================== AUTO LOAD ================== */
+{% if selected|length>0 %}
+loadCoin("{{selected[0]}}",document.querySelector('.coin'));
+{% endif %}
+</script>
+
+</body>
+</html>
